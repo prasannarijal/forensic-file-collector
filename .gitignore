@@ -1,0 +1,5 @@
+test_evidence/
+evidence.db
+chain_of_custody.csv
+.DS_Store
+__pycache__/
