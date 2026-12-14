@@ -1,5 +1,7 @@
 test_evidence/
 evidence.db
+evidence.db.bak-*
 evidence_manifest.csv
+chain_of_custody.csv
 .DS_Store
 __pycache__/

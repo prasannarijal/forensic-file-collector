@@ -66,28 +66,49 @@ def scan_directory(target_dir):
     """
     Recursively scan target_dir and extract metadata + SHA-256 hashes.
 
-    Returns a tuple of (records_dict, skipped_list). Unreadable files are
-    logged with an UNREADABLE status rather than crashing the scan.
+    Returns (records_dict, skipped_list). Unreadable files and directories
+    are logged with an UNREADABLE status rather than crashing or vanishing.
+    Symlinks are skipped and logged to avoid hashing files outside target_dir.
     """
     records = {}
     skipped = []
     collected_utc = datetime.now(timezone.utc).isoformat()
 
-    # Resolve output paths so the tool never hashes its own artifacts
     tool_outputs = {os.path.abspath(DB_NAME), os.path.abspath(CSV_NAME)}
+    abs_db_dir = os.path.dirname(os.path.abspath(DB_NAME))
 
-    for root, _, files in os.walk(target_dir):
+    def on_walk_error(err):
+        rel_err_path = os.path.relpath(err.filename, target_dir)
+        records[rel_err_path] = {
+            "file_path": rel_err_path,
+            "file_size": None,
+            "extension": "<dir>",
+            "modified_utc": None,
+            "sha256_hash": None,
+            "status": f"UNREADABLE DIR: {err.strerror or err}",
+            "collected_utc": collected_utc,
+        }
+
+    for root, _, files in os.walk(target_dir, onerror=on_walk_error):
         for filename in files:
             full_path = os.path.join(root, filename)
             abs_path = os.path.abspath(full_path)
             rel_path = os.path.relpath(full_path, target_dir)
 
-            if abs_path in tool_outputs:
-                skipped.append((rel_path, "Tool output file"))
+            # Skip the tool's own outputs and archived DB backups
+            if abs_path in tool_outputs or (
+                os.path.dirname(abs_path) == abs_db_dir
+                and filename.startswith(f"{DB_NAME}.bak-")
+            ):
+                skipped.append((rel_path, "Tool output/backup file"))
                 continue
 
             if filename == ".DS_Store":
                 skipped.append((rel_path, "macOS Finder metadata"))
+                continue
+
+            if os.path.islink(full_path):
+                skipped.append((rel_path, "Symlink (not followed)"))
                 continue
 
             ext = os.path.splitext(filename)[1].lower() or "none"
@@ -121,19 +142,43 @@ def scan_directory(target_dir):
 
 
 def collect_evidence(target_dir, operator, case_id, force):
-    """Collect baseline evidence, store in SQLite, and export CSV manifest."""
-    if os.path.exists(DB_NAME):
-        if not force:
-            print(
-                f"Error: '{DB_NAME}' already exists. Refusing to overwrite existing "
-                "baseline. Pass --force to replace it."
-            )
-            sys.exit(1)
-        os.remove(DB_NAME)
+    """Collect baseline evidence, archive any prior DB on --force, and export CSV."""
+    db_exists = os.path.exists(DB_NAME)
+    if db_exists and not force:
+        print(
+            f"Error: '{DB_NAME}' already exists. Refusing to overwrite existing "
+            "baseline. Pass --force to archive it and create a new baseline."
+        )
+        sys.exit(1)
 
+    # Scan first so an interrupted run never destroys the existing baseline
     records, skipped = scan_directory(target_dir)
-    run_utc = datetime.now(timezone.utc).isoformat()
+    now_utc = datetime.now(timezone.utc)
+    run_utc = now_utc.isoformat()
     abs_target = os.path.abspath(target_dir)
+
+    backup_name = None
+    if db_exists and force:
+        stamp = now_utc.strftime("%Y%m%dT%H%M%SZ")
+        backup_name = f"{DB_NAME}.bak-{stamp}"
+        os.rename(DB_NAME, backup_name)
+
+    with open(CSV_NAME, "w", newline="", encoding="utf-8") as csvfile:
+        fieldnames = [
+            "file_path",
+            "file_size",
+            "extension",
+            "modified_utc",
+            "sha256_hash",
+            "status",
+            "collected_utc",
+        ]
+        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+        writer.writeheader()
+        for data in records.values():
+            writer.writerow(data)
+
+    manifest_hash = compute_sha256(CSV_NAME)
 
     conn = init_db(DB_NAME)
     cursor = conn.cursor()
@@ -159,8 +204,8 @@ def collect_evidence(target_dir, operator, case_id, force):
 
     unreadable_count = sum(1 for r in records.values() if r["status"] != "OK")
     summary = (
-        f"Collected {len(records)} files "
-        f"({unreadable_count} unreadable, {len(skipped)} skipped)"
+        f"Collected {len(records)} items ({unreadable_count} unreadable, "
+        f"{len(skipped)} skipped) | Manifest SHA-256: {manifest_hash}"
     )
 
     cursor.execute(
@@ -173,26 +218,14 @@ def collect_evidence(target_dir, operator, case_id, force):
     conn.commit()
     conn.close()
 
-    with open(CSV_NAME, "w", newline="", encoding="utf-8") as csvfile:
-        fieldnames = [
-            "file_path",
-            "file_size",
-            "extension",
-            "modified_utc",
-            "sha256_hash",
-            "status",
-            "collected_utc",
-        ]
-        writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
-        writer.writeheader()
-        for data in records.values():
-            writer.writerow(data)
-
-    print(f"[COLLECTED] {summary}.")
-    print(f"  Operator: {operator} | Case: {case_id}")
-    print(f"  Outputs:  {DB_NAME}, {CSV_NAME}")
+    print(f"[COLLECTED] {len(records)} items ({unreadable_count} unreadable, {len(skipped)} skipped).")
+    print(f"  Operator:        {operator} | Case: {case_id}")
+    print(f"  Outputs:         {DB_NAME}, {CSV_NAME}")
+    print(f"  Manifest SHA256: {manifest_hash}")
+    if backup_name:
+        print(f"  Prior DB saved:  {backup_name}")
     for path, reason in skipped:
-        print(f"  SKIPPED:  {path} ({reason})")
+        print(f"  SKIPPED:         {path} ({reason})")
 
 
 def verify_evidence(target_dir, operator):
@@ -204,7 +237,6 @@ def verify_evidence(target_dir, operator):
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
 
-    # Check if the target directory matches the original collection path
     cursor.execute(
         "SELECT case_id, target_dir FROM runs WHERE mode = 'collect' ORDER BY id DESC LIMIT 1"
     )
@@ -225,6 +257,7 @@ def verify_evidence(target_dir, operator):
     current, skipped = scan_directory(target_dir)
 
     modified = []
+    now_readable = []
     deleted = {}
     added = {}
     unreadable = []
@@ -234,6 +267,8 @@ def verify_evidence(target_dir, operator):
             deleted[path] = base["hash"]
         elif current[path]["status"] != "OK":
             unreadable.append((path, current[path]["status"]))
+        elif base["status"] != "OK":
+            now_readable.append((path, current[path]["sha256_hash"]))
         elif current[path]["sha256_hash"] != base["hash"]:
             modified.append((path, base["hash"], current[path]["sha256_hash"]))
 
@@ -256,31 +291,34 @@ def verify_evidence(target_dir, operator):
                 del added[add_path]
                 break
 
-    has_issues = bool(modified or deleted or added or renamed or unreadable)
+    has_issues = bool(modified or now_readable or deleted or added or renamed or unreadable)
     run_utc = datetime.now(timezone.utc).isoformat()
 
     if not has_issues:
-        summary = f"Verified {len(baseline)} files: 0 discrepancies"
+        summary = f"Verified {len(baseline)} items: 0 discrepancies"
         print(f"[INTEGRITY VERIFIED] {summary}.")
     else:
         summary = (
-            f"Discrepancies found: {len(modified)} modified, {len(deleted)} deleted, "
-            f"{len(added)} added, {len(renamed)} renamed, {len(unreadable)} unreadable"
+            f"Discrepancies found: {len(modified)} modified, {len(now_readable)} now_readable, "
+            f"{len(deleted)} deleted, {len(added)} added, {len(renamed)} renamed, "
+            f"{len(unreadable)} unreadable"
         )
         print(f"[ALERT] {summary}:")
         for path, old_h, new_h in modified:
-            print(f"  MODIFIED:   {path}\n    Old SHA-256: {old_h}\n    New SHA-256: {new_h}")
+            print(f"  MODIFIED:     {path}\n    Old SHA-256: {old_h}\n    New SHA-256: {new_h}")
+        for path, new_h in now_readable:
+            print(f"  NOW READABLE: {path} (was unreadable in baseline)\n    SHA-256: {new_h}")
         for old_p, new_p, h in renamed:
-            print(f"  RENAMED:    {old_p} -> {new_p}\n    SHA-256: {h}")
+            print(f"  RENAMED:      {old_p} -> {new_p}\n    SHA-256: {h}")
         for path in deleted:
-            print(f"  DELETED:    {path}")
+            print(f"  DELETED:      {path}")
         for path in added:
-            print(f"  ADDED:      {path}")
+            print(f"  ADDED:        {path}")
         for path, err in unreadable:
-            print(f"  UNREADABLE: {path} ({err})")
+            print(f"  UNREADABLE:   {path} ({err})")
 
     for path, reason in skipped:
-        print(f"  SKIPPED:    {path} ({reason})")
+        print(f"  SKIPPED:      {path} ({reason})")
 
     cursor.execute(
         """
@@ -308,15 +346,15 @@ def main():
     )
     parser.add_argument("target_dir", help="Path to the target evidence directory")
     parser.add_argument(
-        "--operator", default="unknown", help="Name of the examiner running the tool"
+        "--operator", required=True, help="Name of the examiner running the tool"
     )
     parser.add_argument(
-        "--case", default="UNASSIGNED", help="Case identifier for audit logging"
+        "--case", help="Case identifier for audit logging (required for collect)"
     )
     parser.add_argument(
         "--force",
         action="store_true",
-        help="Allow overwriting an existing evidence.db baseline",
+        help="Archive existing evidence.db before creating a new baseline",
     )
     args = parser.parse_args()
 
@@ -325,6 +363,8 @@ def main():
         sys.exit(1)
 
     if args.mode == "collect":
+        if not args.case:
+            parser.error("--case is required when running in 'collect' mode.")
         collect_evidence(args.target_dir, args.operator, args.case, args.force)
     elif args.mode == "verify":
         verify_evidence(args.target_dir, args.operator)
