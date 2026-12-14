@@ -1,14 +1,14 @@
 """
-Forensic File Collector & Chain-of-Custody Verifier
+Forensic File Collector & Integrity Verifier
 
-A command-line utility for defensible digital evidence collection and integrity
-verification. Recursively catalogs files in a target directory, extracts key
-forensic metadata in UTC, computes SHA-256 hashes, logs results to a SQLite
-database, and exports a CSV chain-of-custody report.
+A command-line utility for defensible digital evidence collection, hash
+manifest generation, and integrity verification. Recursively catalogs files
+in a target directory, extracts filesystem metadata in UTC, computes SHA-256
+hashes, logs results and audit runs to SQLite, and exports a CSV manifest.
 
 Usage:
-    python3 collector.py collect <target_directory>
-    python3 collector.py verify <target_directory>
+    python3 collector.py collect <target_dir> --operator "Name" --case "CASE-001"
+    python3 collector.py verify <target_dir> --operator "Name"
 """
 
 import argparse
@@ -16,29 +16,24 @@ import csv
 import hashlib
 import os
 import sqlite3
+import sys
 from datetime import datetime, timezone
 
-# Default output filenames for the forensic baseline database and audit report
 DB_NAME = "evidence.db"
-CSV_NAME = "chain_of_custody.csv"
+CSV_NAME = "evidence_manifest.csv"
 
 
 def compute_sha256(file_path):
-    """
-    Calculate the SHA-256 cryptographic hash of a file.
-
-    Reads the file in 64KB binary chunks to support large files (e.g., disk
-    images or archives) without exhausting system memory.
-    """
+    """Calculate the SHA-256 hash of a file in 64KB chunks."""
     sha256 = hashlib.sha256()
     with open(file_path, "rb") as f:
-        while chunk := f.read(65536):  # 64KB buffer
+        while chunk := f.read(65536):
             sha256.update(chunk)
     return sha256.hexdigest()
 
 
 def init_db(db_path):
-    """Initialize the SQLite database and create the evidence table if needed."""
+    """Initialize the SQLite database with evidence and audit-run tables."""
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
     cursor.execute("""
@@ -48,7 +43,19 @@ def init_db(db_path):
             extension TEXT,
             modified_utc TEXT,
             sha256_hash TEXT,
+            status TEXT,
             collected_utc TEXT
+        )
+    """)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            mode TEXT,
+            operator TEXT,
+            case_id TEXT,
+            target_dir TEXT,
+            run_utc TEXT,
+            summary TEXT
         )
     """)
     conn.commit()
@@ -57,58 +64,87 @@ def init_db(db_path):
 
 def scan_directory(target_dir):
     """
-    Recursively scan target_dir and extract metadata and SHA-256 hashes.
+    Recursively scan target_dir and extract metadata + SHA-256 hashes.
 
-    All timestamps are normalized to UTC (ISO 8601) to ensure consistent
-    forensic timelines across different time zones.
+    Returns a tuple of (records_dict, skipped_list). Unreadable files are
+    logged with an UNREADABLE status rather than crashing the scan.
     """
     records = {}
+    skipped = []
     collected_utc = datetime.now(timezone.utc).isoformat()
+
+    # Resolve output paths so the tool never hashes its own artifacts
+    tool_outputs = {os.path.abspath(DB_NAME), os.path.abspath(CSV_NAME)}
 
     for root, _, files in os.walk(target_dir):
         for filename in files:
-            # Skip macOS Finder metadata files to avoid false tampering alerts
-            if filename == ".DS_Store":
+            full_path = os.path.join(root, filename)
+            abs_path = os.path.abspath(full_path)
+            rel_path = os.path.relpath(full_path, target_dir)
+
+            if abs_path in tool_outputs:
+                skipped.append((rel_path, "Tool output file"))
                 continue
 
-            full_path = os.path.join(root, filename)
-            # Store relative paths so verification remains portable across machines
-            rel_path = os.path.relpath(full_path, target_dir)
-            stat = os.stat(full_path)
+            if filename == ".DS_Store":
+                skipped.append((rel_path, "macOS Finder metadata"))
+                continue
 
-            records[rel_path] = {
-                "file_path": rel_path,
-                "file_size": stat.st_size,
-                "extension": os.path.splitext(filename)[1].lower() or "none",
-                "modified_utc": datetime.fromtimestamp(
-                    stat.st_mtime, tz=timezone.utc
-                ).isoformat(),
-                "sha256_hash": compute_sha256(full_path),
-                "collected_utc": collected_utc,
-            }
-    return records
+            ext = os.path.splitext(filename)[1].lower() or "none"
+
+            try:
+                stat = os.stat(full_path)
+                file_hash = compute_sha256(full_path)
+                records[rel_path] = {
+                    "file_path": rel_path,
+                    "file_size": stat.st_size,
+                    "extension": ext,
+                    "modified_utc": datetime.fromtimestamp(
+                        stat.st_mtime, tz=timezone.utc
+                    ).isoformat(),
+                    "sha256_hash": file_hash,
+                    "status": "OK",
+                    "collected_utc": collected_utc,
+                }
+            except OSError as e:
+                records[rel_path] = {
+                    "file_path": rel_path,
+                    "file_size": None,
+                    "extension": ext,
+                    "modified_utc": None,
+                    "sha256_hash": None,
+                    "status": f"UNREADABLE: {e.strerror or e}",
+                    "collected_utc": collected_utc,
+                }
+
+    return records, skipped
 
 
-def collect_evidence(target_dir):
-    """
-    Perform a baseline collection of target_dir, store records in SQLite,
-    and export a Chain-of-Custody CSV report.
-    """
-    # Reset any existing baseline database before starting a fresh collection
+def collect_evidence(target_dir, operator, case_id, force):
+    """Collect baseline evidence, store in SQLite, and export CSV manifest."""
     if os.path.exists(DB_NAME):
+        if not force:
+            print(
+                f"Error: '{DB_NAME}' already exists. Refusing to overwrite existing "
+                "baseline. Pass --force to replace it."
+            )
+            sys.exit(1)
         os.remove(DB_NAME)
+
+    records, skipped = scan_directory(target_dir)
+    run_utc = datetime.now(timezone.utc).isoformat()
+    abs_target = os.path.abspath(target_dir)
 
     conn = init_db(DB_NAME)
     cursor = conn.cursor()
-    records = scan_directory(target_dir)
 
-    # Use parameterized queries to safely insert file metadata into SQLite
     for data in records.values():
         cursor.execute(
             """
             INSERT INTO evidence (
-                file_path, file_size, extension, modified_utc, sha256_hash, collected_utc
-            ) VALUES (?, ?, ?, ?, ?, ?)
+                file_path, file_size, extension, modified_utc,
+                sha256_hash, status, collected_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 data["file_path"],
@@ -116,20 +152,35 @@ def collect_evidence(target_dir):
                 data["extension"],
                 data["modified_utc"],
                 data["sha256_hash"],
+                data["status"],
                 data["collected_utc"],
             ),
         )
+
+    unreadable_count = sum(1 for r in records.values() if r["status"] != "OK")
+    summary = (
+        f"Collected {len(records)} files "
+        f"({unreadable_count} unreadable, {len(skipped)} skipped)"
+    )
+
+    cursor.execute(
+        """
+        INSERT INTO runs (mode, operator, case_id, target_dir, run_utc, summary)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        ("collect", operator, case_id, abs_target, run_utc, summary),
+    )
     conn.commit()
     conn.close()
 
-    # Export a human-readable Chain-of-Custody report for legal/audit review
-    with open(CSV_NAME, "w", newline="") as csvfile:
+    with open(CSV_NAME, "w", newline="", encoding="utf-8") as csvfile:
         fieldnames = [
             "file_path",
             "file_size",
             "extension",
             "modified_utc",
             "sha256_hash",
+            "status",
             "collected_utc",
         ]
         writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
@@ -137,60 +188,118 @@ def collect_evidence(target_dir):
         for data in records.values():
             writer.writerow(data)
 
-    print(f"[COLLECTED] {len(records)} files logged to {DB_NAME} and {CSV_NAME}.")
+    print(f"[COLLECTED] {summary}.")
+    print(f"  Operator: {operator} | Case: {case_id}")
+    print(f"  Outputs:  {DB_NAME}, {CSV_NAME}")
+    for path, reason in skipped:
+        print(f"  SKIPPED:  {path} ({reason})")
 
 
-def verify_evidence(target_dir):
-    """
-    Re-scan target_dir and compare current SHA-256 hashes against the SQLite
-    baseline to detect modified, deleted, or newly added files.
-    """
+def verify_evidence(target_dir, operator):
+    """Compare current directory state against the SQLite baseline."""
     if not os.path.exists(DB_NAME):
-        print(f"Error: {DB_NAME} not found. Run 'collect' first.")
-        return
+        print(f"Error: '{DB_NAME}' not found. Run 'collect' first.")
+        sys.exit(1)
 
-    # Load baseline file paths and SHA-256 hashes from SQLite
     conn = sqlite3.connect(DB_NAME)
     cursor = conn.cursor()
-    cursor.execute("SELECT file_path, sha256_hash FROM evidence")
-    baseline = dict(cursor.fetchall())
-    conn.close()
 
-    current = scan_directory(target_dir)
+    # Check if the target directory matches the original collection path
+    cursor.execute(
+        "SELECT case_id, target_dir FROM runs WHERE mode = 'collect' ORDER BY id DESC LIMIT 1"
+    )
+    last_collect = cursor.fetchone()
+    case_id = last_collect[0] if last_collect else "UNASSIGNED"
+    abs_target = os.path.abspath(target_dir)
+
+    if last_collect and last_collect[1] != abs_target:
+        print(
+            f"[WARNING] Target directory differs from baseline:\n"
+            f"  Baseline: {last_collect[1]}\n"
+            f"  Current:  {abs_target}"
+        )
+
+    cursor.execute("SELECT file_path, sha256_hash, status FROM evidence")
+    baseline = {row[0]: {"hash": row[1], "status": row[2]} for row in cursor.fetchall()}
+
+    current, skipped = scan_directory(target_dir)
 
     modified = []
-    deleted = []
-    added = []
+    deleted = {}
+    added = {}
+    unreadable = []
 
-    # Check every baseline file for deletion or hash mismatch (tampering)
-    for path, old_hash in baseline.items():
+    for path, base in baseline.items():
         if path not in current:
-            deleted.append(path)
-        elif current[path]["sha256_hash"] != old_hash:
-            modified.append((path, old_hash, current[path]["sha256_hash"]))
+            deleted[path] = base["hash"]
+        elif current[path]["status"] != "OK":
+            unreadable.append((path, current[path]["status"]))
+        elif current[path]["sha256_hash"] != base["hash"]:
+            modified.append((path, base["hash"], current[path]["sha256_hash"]))
 
-    # Identify any new, untracked files introduced after baseline collection
-    for path in current:
+    for path, cur in current.items():
         if path not in baseline:
-            added.append(path)
+            if cur["status"] != "OK":
+                unreadable.append((path, cur["status"]))
+            else:
+                added[path] = cur["sha256_hash"]
 
-    # Output verification summary
-    if not (modified or deleted or added):
-        print(f"[INTEGRITY VERIFIED] {len(baseline)} files checked. 0 issues found.")
+    # Match deleted and added files by hash to identify renames/moves
+    renamed = []
+    for add_path, add_hash in list(added.items()):
+        if add_hash is None:
+            continue
+        for del_path, del_hash in list(deleted.items()):
+            if del_hash == add_hash:
+                renamed.append((del_path, add_path, add_hash))
+                del deleted[del_path]
+                del added[add_path]
+                break
+
+    has_issues = bool(modified or deleted or added or renamed or unreadable)
+    run_utc = datetime.now(timezone.utc).isoformat()
+
+    if not has_issues:
+        summary = f"Verified {len(baseline)} files: 0 discrepancies"
+        print(f"[INTEGRITY VERIFIED] {summary}.")
     else:
-        print("[ALERT] Integrity discrepancies detected:")
+        summary = (
+            f"Discrepancies found: {len(modified)} modified, {len(deleted)} deleted, "
+            f"{len(added)} added, {len(renamed)} renamed, {len(unreadable)} unreadable"
+        )
+        print(f"[ALERT] {summary}:")
         for path, old_h, new_h in modified:
-            print(f"  MODIFIED: {path}\n    Old SHA-256: {old_h}\n    New SHA-256: {new_h}")
+            print(f"  MODIFIED:   {path}\n    Old SHA-256: {old_h}\n    New SHA-256: {new_h}")
+        for old_p, new_p, h in renamed:
+            print(f"  RENAMED:    {old_p} -> {new_p}\n    SHA-256: {h}")
         for path in deleted:
-            print(f"  DELETED:  {path}")
+            print(f"  DELETED:    {path}")
         for path in added:
-            print(f"  ADDED:    {path}")
+            print(f"  ADDED:      {path}")
+        for path, err in unreadable:
+            print(f"  UNREADABLE: {path} ({err})")
+
+    for path, reason in skipped:
+        print(f"  SKIPPED:    {path} ({reason})")
+
+    cursor.execute(
+        """
+        INSERT INTO runs (mode, operator, case_id, target_dir, run_utc, summary)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """,
+        ("verify", operator, case_id, abs_target, run_utc, summary),
+    )
+    conn.commit()
+    conn.close()
+
+    if has_issues:
+        sys.exit(1)
 
 
 def main():
     """Parse CLI arguments and route execution to collect or verify mode."""
     parser = argparse.ArgumentParser(
-        description="Forensic File Collector & Chain-of-Custody Verifier"
+        description="Forensic File Collector & Integrity Verifier"
     )
     parser.add_argument(
         "mode",
@@ -198,17 +307,29 @@ def main():
         help="Operation mode: 'collect' creates a baseline; 'verify' checks integrity",
     )
     parser.add_argument("target_dir", help="Path to the target evidence directory")
+    parser.add_argument(
+        "--operator", default="unknown", help="Name of the examiner running the tool"
+    )
+    parser.add_argument(
+        "--case", default="UNASSIGNED", help="Case identifier for audit logging"
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Allow overwriting an existing evidence.db baseline",
+    )
     args = parser.parse_args()
 
     if not os.path.isdir(args.target_dir):
         print(f"Error: '{args.target_dir}' is not a valid directory.")
-        return
+        sys.exit(1)
 
     if args.mode == "collect":
-        collect_evidence(args.target_dir)
+        collect_evidence(args.target_dir, args.operator, args.case, args.force)
     elif args.mode == "verify":
-        verify_evidence(args.target_dir)
+        verify_evidence(args.target_dir, args.operator)
 
 
 if __name__ == "__main__":
     main()
+    
